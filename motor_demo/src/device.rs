@@ -18,25 +18,30 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use motor_demo_api::{ControlMode, InjectFault, Load, Preset, Profile, SensorMode};
 use motor_sim::{Faults, Motor, MotorParams, presets};
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
+use wire_weaver::WireWeaverAsyncApiBackend;
+use wire_weaver::lifecycle::{self, Gate, Levels, Lifecycle, Place, ResetCause, Start, Step};
 use wire_weaver::prelude::*;
-use wire_weaver::{EventWriter, MessageSink, WireWeaverAsyncApiBackend};
 use wire_weaver_client::in_process::{self, TokioClock};
-use ww_device::{LinkConfig, MessageRx, MessageTx};
+use ww_device::lifecycle::Holds;
+use ww_device::timed::TimedRequests;
+use ww_device::udp::{DatagramSocket, UdpBuffers, udp_server};
+use ww_device::{LinkConfig, MessageRx, MessageTx, SessionKey};
 use ww_stream::observe::ObserveLimits;
 
 use crate::controller::{
-    Config, ControlValues, Controller, FocValues, PWM_HZ, Ran, TelemetryValues,
+    Config, ControlValues, Controller, FocValues, PWM_HZ, Ran, Setpoints, TelemetryValues,
 };
 use crate::units::{SECONDS_PER_HOUR, Same, rad_per_s, rpm};
 use ww_si::ww_numeric::NumericBaseType;
 use ww_si::{
-    Ampere, AngularVelocity, Coulomb, Degree, Joule, Prefix, Quantity, Radian, Ratio, Second,
-    Torque, Volt, Watt, Weber,
+    Ampere, AngularVelocity, Coulomb, Degree, Joule, Millis, Prefix, Quantity, Radian, Ratio,
+    Second, Torque, Volt, Watt, Weber,
 };
 
 /// One PWM period, simulated µs.
@@ -65,15 +70,39 @@ pub const LIMITS: ObserveLimits = ObserveLimits {
     samples_min_every_us: ObserveLimits::DEFAULT.samples_min_every_us,
 };
 
-/// q current limit for each motor, A.
+/// Steps of the ramp at the end of a hold, `RAMP_STEP` apart: 1 s from the first step to the drive off.
+const RAMP_STEPS: u16 = 10;
+const RAMP_STEP: Millis<u16> = Millis::new(100);
+
+/// Hosts served at once over UDP: a holder, viewers and one more, as a session with a hold is never evicted.
+const UDP_SESSIONS: usize = 4;
+
+/// The place of `control`, the only level with a hold.
+const CONTROL_PLACE: Place = match Place::new(0) {
+    Some(place) => place,
+    None => panic!("0 is a place"),
+};
+const _: () = assert!(
+    api_impl::PLACES == 1,
+    "`control` is the only level with a hold"
+);
+
+/// A ramp on its way: the setpoints it started from and the steps done.
+#[derive(Clone, Copy, Debug)]
+struct Ramp {
+    from: Setpoints,
+    done: u16,
+}
+
 /// A setter's refusal of its one argument.
 fn invalid_argument(reason: &'static str) -> CommonError<'static> {
     CommonError::InvalidArgument {
         arg: ww_si::Index::new(0),
-        reason: MaxLen::new_unchecked(reason),
+        reason: Detail::text(reason),
     }
 }
 
+/// The motor of a preset and its q current limit, A.
 fn motor(preset: Preset) -> (MotorParams, f32) {
     match preset {
         Preset::IndustrialSpm => (presets::industrial_spm(), 10.0),
@@ -139,6 +168,9 @@ pub struct Device {
     time_scale: f32,
     real_time_factor: f32,
     seed: u64,
+    /// Who holds `control`. One per device, leaked: the server wants it `'static`.
+    holds: &'static Holds<{ api_impl::PLACES }>,
+    ramp: Option<Ramp>,
     /// PWM periods since the device started, never reset: the device's clock.
     steps: u64,
     /// Each tier's values as quantities, from its last run.
@@ -168,6 +200,8 @@ impl Device {
             time_scale: opts.time_scale,
             real_time_factor: 0.0,
             seed: opts.seed,
+            holds: Box::leak(Box::new(Holds::new())),
+            ramp: None,
             steps: 0,
             foc: FocQuantities::new(&FocValues::default()),
             control: ControlQuantities::new(&ControlValues::default()),
@@ -245,9 +279,40 @@ impl Device {
         self.profile_start_us = self.now_us();
     }
 
+    /// The next step of the ramp at the end of a hold: the setpoints go down evenly to zero, then the drive is off.
+    fn ramp_step(&mut self) -> Step {
+        self.manual();
+        let set = self.ctl.set;
+        let mut ramp = self.ramp.take().unwrap_or(Ramp { from: set, done: 0 });
+        if set.mode == ControlMode::Off || ramp.done >= RAMP_STEPS {
+            if set.mode != ControlMode::Off {
+                self.ctl.set.mode = ControlMode::Off;
+                self.mark_changed_control_mode();
+            }
+            return Step::Done;
+        }
+        ramp.done += 1;
+        let left = f32::from(RAMP_STEPS - ramp.done) / f32::from(RAMP_STEPS);
+        self.ctl.set.duty = ramp.from.duty * left;
+        self.ctl.set.current = ramp.from.current * left;
+        self.ctl.set.erpm = ramp.from.erpm * left;
+        self.mark_changed_control_duty_target();
+        self.mark_changed_control_current_target();
+        self.mark_changed_control_speed_target();
+        self.ramp = Some(ramp);
+        Step::Again(RAMP_STEP)
+    }
+
     /// A host took over the setpoints: the profile stops.
     fn manual(&mut self) {
         self.profile = Profile::Off;
+    }
+}
+
+impl Lifecycle for Device {
+    /// The same ramp for a holder that is gone, one that ended its hold and a device going down.
+    fn on_host_lost(&mut self, _now: lifecycle::Instant) -> Step {
+        self.ramp_step()
     }
 }
 
@@ -451,6 +516,14 @@ tier!(telemetry: TelemetryValues => TelemetryQuantities, mark_telemetry;
 
 /// Setpoints, sim settings and methods
 impl Device {
+    fn lifecycle_gate(&self) -> &Gate {
+        self.holds.gate()
+    }
+
+    fn control_lifecycle(&mut self) -> &mut impl Lifecycle {
+        self
+    }
+
     fn observe_state(&mut self) -> &mut api_impl::ObserveState<api_impl::ObserveBatches<'static>> {
         &mut self.observe
     }
@@ -471,6 +544,8 @@ impl Device {
             return SetResult::SetError(CommonError::Unsupported);
         }
         self.manual();
+        // a safe value written when the steps ran out of time ends the ramp too
+        self.ramp = None;
         self.ctl.set.mode = value;
         self.ctl.clear_fault();
         self.mark_changed_control_mode();
@@ -650,6 +725,13 @@ impl Device {
         if matches!(value, Profile::Unknown(_)) {
             return SetResult::SetError(CommonError::Unsupported);
         }
+        // the generated server guards `control` only; the speed steps drive the motor from outside it
+        if value == Profile::SpeedSteps && self.lifecycle_gate().check(CONTROL_PLACE, true).is_err()
+        {
+            return SetResult::SetError(CommonError::WrongState {
+                reason: Detail::text("needs a hold on control"),
+            });
+        }
         if value != self.profile {
             self.profile_start_us = self.now_us();
         }
@@ -707,19 +789,26 @@ pub mod api_impl {
 
 impl WireWeaverAsyncApiBackend for Device {
     type Medium = ();
+    type Lock = wire_weaver::CriticalSectionRawMutex;
 
     async fn process_bytes<'a>(
         &mut self,
-        out: &mut EventWriter<'_, impl MessageSink>,
+        origin: &wire_weaver::CallContext,
+        out: &mut wire_weaver::EventQueue<'_, Self::Lock>,
         medium: (),
         data: &[u8],
         scratch: &'a mut [u8],
     ) -> Result<&'a [u8], ShrinkWrapError> {
-        self.process_request_bytes(data, scratch, out, medium).await
+        self.process_request_from(origin, data, scratch, out, medium)
+            .await
     }
 
     fn version(&self) -> wire_weaver::ww_version::FullVersion<'_> {
         motor_demo_api::MOTOR_DEMO_FULL_GID
+    }
+
+    fn levels(&mut self) -> Option<&mut dyn Levels> {
+        Some(self)
     }
 }
 
@@ -730,6 +819,9 @@ pub enum Medium {
     InProcess(String),
     /// A UDP socket bound to this address: `ClientConfig::udp_addr(addr)`.
     Udp(SocketAddr),
+    /// Simulated UDP datagrams in this process, under a path: `ClientConfig::in_process_path(path)`. It serves
+    /// several hosts at once, as [Medium::Udp] does, and runs on a paused clock.
+    SimulatedUdp(String),
 }
 
 /// A device running in its own thread, stopped when dropped.
@@ -773,7 +865,7 @@ impl Drop for DeviceThread {
     }
 }
 
-/// Start a device on `medium`.
+/// Start a device on `medium` in a thread of its own.
 pub fn spawn(medium: Medium, opts: Options) -> anyhow::Result<DeviceThread> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -782,36 +874,69 @@ pub fn spawn(medium: Medium, opts: Options) -> anyhow::Result<DeviceThread> {
         .enable_all()
         .build()?;
     // bound or registered before the thread starts, so a host can connect as soon as this returns
-    let (bound, udp_addr) = match &medium {
-        Medium::Udp(addr) => {
-            let socket = std::net::UdpSocket::bind(addr)?;
-            socket.set_nonblocking(true)?;
-            let addr = socket.local_addr()?;
-            (Bound::Udp(socket), Some(addr))
-        }
-        Medium::InProcess(path) => {
-            let (tx, rx) = in_process::device(path, MAX_MESSAGE_LEN);
-            (Bound::InProcess(tx, rx), None)
-        }
-    };
+    let bound = bind(&medium)?;
+    let udp_addr = bound.udp_addr();
     let thread = std::thread::Builder::new()
         .name("motor_demo device".into())
-        .spawn(move || {
-            rt.block_on(async move {
-                let mut device = Device::new(opts);
-                match bound {
-                    Bound::Udp(socket) => {
-                        serve_udp(UdpSocket::from_std(socket)?, &mut device, &stop2).await
-                    }
-                    Bound::InProcess(tx, rx) => serve_in_process(tx, rx, &mut device, &stop2).await,
-                }
-            })
-        })?;
+        .spawn(move || rt.block_on(bound.serve_until(opts, &stop2)))?;
     Ok(DeviceThread {
         stop,
         thread: Some(thread),
         udp_addr,
     })
+}
+
+/// A device registered or bound to its medium, so a host can connect, and not yet serving.
+pub struct Bound(BoundMedium);
+
+enum BoundMedium {
+    Udp(std::net::UdpSocket),
+    InProcess(in_process::DeviceTx, in_process::DeviceRx),
+    SimulatedUdp(in_process::UdpPort),
+}
+
+/// Binds a device to `medium`.
+pub fn bind(medium: &Medium) -> anyhow::Result<Bound> {
+    Ok(Bound(match medium {
+        Medium::Udp(addr) => {
+            let socket = std::net::UdpSocket::bind(addr)?;
+            socket.set_nonblocking(true)?;
+            BoundMedium::Udp(socket)
+        }
+        Medium::InProcess(path) => {
+            let (tx, rx) = in_process::device(path, MAX_MESSAGE_LEN);
+            BoundMedium::InProcess(tx, rx)
+        }
+        Medium::SimulatedUdp(path) => BoundMedium::SimulatedUdp(in_process::udp_device(path)),
+    }))
+}
+
+impl Bound {
+    /// Address of the UDP socket, with the port the system picked for port 0.
+    pub fn udp_addr(&self) -> Option<SocketAddr> {
+        match &self.0 {
+            BoundMedium::Udp(socket) => socket.local_addr().ok(),
+            BoundMedium::InProcess(..) | BoundMedium::SimulatedUdp(_) => None,
+        }
+    }
+
+    /// Runs the device until the future is dropped. The future is not `Send`: spawn it in a `LocalSet`.
+    pub async fn serve(self, opts: Options) -> anyhow::Result<()> {
+        self.serve_until(opts, &AtomicBool::new(false)).await
+    }
+
+    async fn serve_until(self, opts: Options, stop: &AtomicBool) -> anyhow::Result<()> {
+        let mut device = Device::new(opts);
+        match self.0 {
+            BoundMedium::Udp(socket) => {
+                let socket = Socket(UdpSocket::from_std(socket)?);
+                serve_udp(socket, &mut device, stop).await;
+            }
+            BoundMedium::SimulatedUdp(socket) => serve_udp(socket, &mut device, stop).await,
+            BoundMedium::InProcess(tx, rx) => serve_in_process(tx, rx, &mut device, stop).await,
+        }
+        Ok(())
+    }
 }
 
 fn link_config() -> LinkConfig<'static> {
@@ -824,18 +949,12 @@ fn link_config() -> LinkConfig<'static> {
     )
 }
 
-/// A medium ready to serve
-enum Bound {
-    Udp(std::net::UdpSocket),
-    InProcess(in_process::DeviceTx, in_process::DeviceRx),
-}
-
 async fn serve_in_process(
     tx: in_process::DeviceTx,
     rx: in_process::DeviceRx,
     device: &mut Device,
     stop: &AtomicBool,
-) -> anyhow::Result<()> {
+) {
     let mut scratch = [0u8; MAX_MESSAGE_LEN];
     let mut event_scratch = [0u8; MAX_MESSAGE_LEN];
     let server = ww_device::Server::new(
@@ -846,14 +965,23 @@ async fn serve_in_process(
         &mut scratch,
         &mut event_scratch,
     );
+    let mut server = server.with_lifecycle(device.holds);
+    server.on_device_start(start(), device).await;
     run(server, device, stop).await;
-    Ok(())
+}
+
+/// How the simulated device starts: no hold was lost with it.
+fn start() -> Start {
+    Start {
+        cause: ResetCause::PowerOn,
+        was_held: false,
+    }
 }
 
 /// ww_device's UDP medium on a tokio socket
 struct Socket(UdpSocket);
 
-impl ww_device::udp::DatagramSocket for Socket {
+impl DatagramSocket for Socket {
     type Addr = SocketAddr;
     type RecvError = std::io::Error;
     type SendError = std::io::Error;
@@ -867,17 +995,16 @@ impl ww_device::udp::DatagramSocket for Socket {
     }
 }
 
-async fn serve_udp(
-    socket: UdpSocket,
+async fn serve_udp<S: DatagramSocket<Addr: SessionKey>>(
+    socket: S,
     device: &mut Device,
     stop: &AtomicBool,
-) -> anyhow::Result<()> {
-    use ww_device::udp::{UdpBuffers, UdpConnection, udp_server};
-    let conn = UdpConnection::new(Socket(socket));
-    let mut buffers = Box::new(UdpBuffers::<MAX_MESSAGE_LEN>::new());
-    let server = udp_server(link_config(), &conn, TokioClock::new(), &mut buffers);
+) {
+    let mut buffers = Box::new(UdpBuffers::<MAX_MESSAGE_LEN, UDP_SESSIONS>::new());
+    let server = udp_server(link_config(), &socket, TokioClock::new(), &mut buffers);
+    let mut server = server.with_lifecycle(device.holds);
+    server.on_device_start(start(), device).await;
     run(server, device, stop).await;
-    Ok(())
 }
 
 /// Simulated time against real time.
@@ -908,11 +1035,15 @@ impl Pace {
 /// Real time a tick may spend stepping before the simulation falls behind.
 const TICK_BUDGET: Duration = Duration::from_millis(4);
 
-async fn run<Tx: MessageTx, Rx: MessageRx>(
-    mut server: ww_device::Server<'_, Tx, Rx, TokioClock>,
+async fn run<Tx, Rx, const N: usize, Q>(
+    mut server: ww_device::Server<'_, Tx, Rx, TokioClock, (), N, Q>,
     device: &mut Device,
     stop: &AtomicBool,
-) {
+) where
+    Tx: MessageTx<Key = Rx::Key>,
+    Rx: MessageRx<Key: SessionKey>,
+    Q: TimedRequests,
+{
     let mut buf = [0u8; MAX_MESSAGE_LEN];
     let mut scratch = ww_stream::batch::Scratch::<SCRATCH_BYTES>::new();
     let mut tick = tokio::time::interval(Duration::from_millis(1));
@@ -920,6 +1051,8 @@ async fn run<Tx: MessageTx, Rx: MessageRx>(
     let mut pace = Pace::new(Instant::now(), device.steps, device.time_scale);
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
+            // requests and the holds' times first, in a fixed order: a run on a paused clock repeats itself
+            biased;
             ready = server.wait() => {
                 _ = server.handle(ready, device).await;
             }

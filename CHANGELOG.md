@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `motor_demo` needs a hold to drive the motor and ramps it down when the hold ends (DEMO-14).
+
 ## 0.2.5 - 17 Nov 2026
 
 ### Changed
