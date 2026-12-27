@@ -7,7 +7,7 @@ slow-timeout = { period = "15s", terminate-after = 2 }
 fail-fast = false
 
 # observe a simulated device for a fixed span of its own time: on a loaded PC the simulation falls behind real time,
-# so a 1 s run takes longer
+# so a 1 s run takes longer. The hold tests step the plant for several seconds of the test's clock
 [[profile.default.overrides]]
-filter = 'package(motor_demo) & binary(observe)'
+filter = 'package(motor_demo) & (binary(observe) | binary(hold))'
 slow-timeout = { period = "15s", terminate-after = 1 }
