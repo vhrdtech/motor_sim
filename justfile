@@ -5,7 +5,7 @@ default:
 # workspace crates changed against main and the crates that depend on them, what to run before a change is
 # ready.
 test *flags:
-    {{ if flags == "--changed" { "changedtests run" } else { just_executable() + " test-all " + flags } }}
+    {{ if flags == "--changed" { "if command -v changedtests >/dev/null; then changedtests run; else " + just_executable() + " test-all; fi" } else { just_executable() + " test-all " + flags } }}
 
 # the workspace's default members: everything but motor_twin (Bevy), which `just lint-twin` covers
 test-all *args:
