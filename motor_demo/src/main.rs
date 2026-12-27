@@ -15,6 +15,8 @@ use motor_demo::host::{LevelRequest, Session, observe};
 use motor_demo::stats::{Level, PROPS, Stats, find};
 use motor_demo::units::rad_per_s;
 use motor_demo_api::{ControlMode, Load, Preset, Profile};
+use wire_weaver_client::Hold;
+use ww_client_server::hold::HoldEnd;
 use ww_client_server::observe::ObserveMode;
 use ww_si::{Ampere, AngularVelocity, Prefix, Ratio};
 
@@ -36,6 +38,9 @@ enum Command {
     Device(DeviceArgs),
     /// Observe properties and show per property the rate they arrive at, per level updates, bytes against the
     /// budget and missed sends.
+    ///
+    /// With --mode, --erpm, --current, --duty or --profile steps it takes the hold on `control` and ends it on exit:
+    /// the device then ramps the motor down, as it does when this program is killed. Otherwise it only looks.
     Observe(ObserveArgs),
     /// List the observable properties.
     List,
@@ -140,6 +145,18 @@ enum ModeArg {
     Duty,
     Current,
     Speed,
+}
+
+/// The name the device shows for the hold on `control`.
+const HOLDER: &str = "motor_demo";
+
+/// Whether the command line asks to drive the motor, which takes the hold on `control`.
+fn drives(a: &ObserveArgs) -> bool {
+    a.mode.is_some()
+        || a.erpm.is_some()
+        || a.current.is_some()
+        || a.duty.is_some()
+        || matches!(a.sim.profile, Some(ProfileArg::Steps))
 }
 
 /// Property names with level, unit and rate tier, for shell completion.
@@ -289,6 +306,8 @@ async fn run_observe(a: ObserveArgs) -> anyhow::Result<()> {
             (Some(dev), client)
         }
     };
+    // taken before the first driving write; dropped on an error, which ends it as lost
+    let hold = take_hold(&client, &a).await?;
     setup(&client, &a).await?;
     let time_scale = client.sim().read_time_scale().read().await?.to_f32();
     let session = observe(&client, &requests(&a, time_scale)?).await?;
@@ -308,15 +327,40 @@ async fn run_observe(a: ObserveArgs) -> anyhow::Result<()> {
             print_props(&stats, &session, time_scale);
         }
         merge(&mut total, stats);
+        if let Some(hold) = &hold {
+            hold.check().context("the hold on control is lost")?;
+        }
         if stop || a.duration.is_some_and(|d| start.elapsed() >= d) {
             break;
         }
+    }
+    if let Some(hold) = hold {
+        hold.end(HoldEnd::Closed)
+            .send()
+            .await
+            .context("end the hold on control")?;
+        println!("hold ended, the device ramps the motor down");
     }
     total.since = start;
     println!("\n{}", style("Total").bold());
     print_levels(&total, &session, time_scale, a.compare, start.elapsed());
     print_props(&total, &session, time_scale);
     Ok(())
+}
+
+/// The hold on `control` when the command line drives the motor, fed until it is ended or dropped.
+async fn take_hold(client: &MotorDemo, a: &ObserveArgs) -> anyhow::Result<Option<Hold>> {
+    if !drives(a) {
+        return Ok(None);
+    }
+    let hold = client
+        .control()
+        .hold(HOLDER)
+        .auto_feed()
+        .take()
+        .await
+        .context("take the hold on control")?;
+    Ok(Some(hold))
 }
 
 /// Write the sim settings and setpoints given on the command line.
