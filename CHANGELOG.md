@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## 0.3.0 - 31 Dec 2026
+
 ### Changed
 
 - `motor_demo` drives only while a program has armed `control`, and ramps the motor down when the arming ends (DEMO-14).
