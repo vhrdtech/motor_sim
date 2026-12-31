@@ -7,10 +7,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[dependencies]
-libm.workspace = true
-
 [features]
 default = ["maps"]
 # Machines from tables (Grid2, Grid3, MapMachine).
 maps = []
+
+[dependencies]
+libm.workspace = true
