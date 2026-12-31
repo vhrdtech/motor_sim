@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `motor_demo` is built on wire_weaver 0.31.0; its API and its protocol stay as they were.
+
 ## 0.3.0 - 31 Dec 2026
 
 ### Changed
