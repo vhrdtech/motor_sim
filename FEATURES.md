@@ -220,9 +220,9 @@ Status: ✅ done, 🚧 partial, 🐛 buggy, 📋 planned, 💡 idea.
   sampler once per tier, the same wire either way. Moved from wire_weaver (its EX-11) with history
   (18 Oct 2026); docs page: wire_weaver `docs/examples/motor_demo.md`, batching: wire_weaver
   `docs/api/batching.md`.
-- ✅ **DEMO-14 hold and ramp**: driving `motor_demo` takes a hold on `control` (wire_weaver SRV-118), reading and
-  observing none; when it ends, or its holder is gone for 1 s, the setpoint ramps to zero over 1 s and the drive is
-  switched off.
+- ✅ **DEMO-14 arming and ramp**: a program arms `control` of `motor_demo` to drive (wire_weaver SRV-122), reading and
+  observing need no arming; when it disarms, or is gone for 1 s, the setpoint ramps to zero over 1 s and the drive is
+  switched off; `control.arming.state` shows who has the level and how the last arming ended.
 - 💡 **DEMO-2 Bevy twin**: `motor_twin`, a 3D digital twin in Bevy on top of `motor_sim`, connected through the HIL-13
   transport (plant in process, in another process, on a HIL plant or a real rig): the motor from FEM-10 geometry,
   rotor in slow motion or strobe, dq phasors, heat colours, the load, egui plots and controls, time controls (MS-36);

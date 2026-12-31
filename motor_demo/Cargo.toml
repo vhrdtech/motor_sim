@@ -23,8 +23,9 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread"
 tracing-subscriber.workspace = true
 wire_weaver = { workspace = true, features = ["std"] }
 wire_weaver_client = { workspace = true, features = ["in_process", "udp"] }
+ww_arming = { workspace = true, features = ["std"] }
 ww_client_server = { workspace = true, features = ["std"] }
-ww_device = { workspace = true, features = ["lifecycle", "udp"] }
+ww_device = { workspace = true, features = ["arming", "udp"] }
 ww_si.workspace = true
 ww_stream = { workspace = true, features = ["std"] }
 

@@ -2,6 +2,7 @@
 
 ### ⚠️ Breaking
 
+* `Control` is armed through the trait `ww_arming::Arming` instead of a hold; rebuild device and host together (DEMO-14).
 * Declares its wire version, `[package.metadata.wire_weaver] wire = "w1.0"` (wire_weaver EVO-31): an API root without it no longer builds on wire_weaver master. The wire bytes don't change.
 
 ### ⚠️ Breaking

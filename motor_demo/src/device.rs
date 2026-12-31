@@ -28,7 +28,7 @@ use wire_weaver::WireWeaverAsyncApiBackend;
 use wire_weaver::lifecycle::{self, Gate, Levels, Lifecycle, Place, ResetCause, Start, Step};
 use wire_weaver::prelude::*;
 use wire_weaver_client::in_process::{self, TokioClock};
-use ww_device::lifecycle::Holds;
+use ww_device::arming::Arms;
 use ww_device::timed::TimedRequests;
 use ww_device::udp::{DatagramSocket, UdpBuffers, udp_server};
 use ww_device::{LinkConfig, MessageRx, MessageTx, SessionKey};
@@ -70,21 +70,22 @@ pub const LIMITS: ObserveLimits = ObserveLimits {
     samples_min_every_us: ObserveLimits::DEFAULT.samples_min_every_us,
 };
 
-/// Steps of the ramp at the end of a hold, `RAMP_STEP` apart: 1 s from the first step to the drive off.
+/// Steps of the ramp at the end of an arming, `RAMP_STEP` apart: 1 s from the first step to the drive off.
 const RAMP_STEPS: u16 = 10;
 const RAMP_STEP: Millis<u16> = Millis::new(100);
 
-/// Hosts served at once over UDP: a holder, viewers and one more, as a session with a hold is never evicted.
+/// Hosts served at once over UDP: the program that drives, viewers and one more, as the session of an armed level is
+/// never evicted.
 const UDP_SESSIONS: usize = 4;
 
-/// The place of `control`, the only level with a hold.
+/// The place of `control`, the only level that can be armed.
 const CONTROL_PLACE: Place = match Place::new(0) {
     Some(place) => place,
     None => panic!("0 is a place"),
 };
 const _: () = assert!(
     api_impl::PLACES == 1,
-    "`control` is the only level with a hold"
+    "`control` is the only level that can be armed"
 );
 
 /// A ramp on its way: the setpoints it started from and the steps done.
@@ -168,8 +169,8 @@ pub struct Device {
     time_scale: f32,
     real_time_factor: f32,
     seed: u64,
-    /// Who holds `control`. One per device, leaked: the server wants it `'static`.
-    holds: &'static Holds<{ api_impl::PLACES }>,
+    /// Who has armed `control`. One per device, leaked: the server wants it `'static`.
+    arms: &'static Arms<{ api_impl::PLACES }>,
     ramp: Option<Ramp>,
     /// PWM periods since the device started, never reset: the device's clock.
     steps: u64,
@@ -200,7 +201,7 @@ impl Device {
             time_scale: opts.time_scale,
             real_time_factor: 0.0,
             seed: opts.seed,
-            holds: Box::leak(Box::new(Holds::new())),
+            arms: Box::leak(Box::new(Arms::new(&api_impl::ARMING))),
             ramp: None,
             steps: 0,
             foc: FocQuantities::new(&FocValues::default()),
@@ -279,7 +280,7 @@ impl Device {
         self.profile_start_us = self.now_us();
     }
 
-    /// The next step of the ramp at the end of a hold: the setpoints go down evenly to zero, then the drive is off.
+    /// The next step of the ramp at the end of an arming: the setpoints go down evenly to zero, then the drive is off.
     fn ramp_step(&mut self) -> Step {
         self.manual();
         let set = self.ctl.set;
@@ -310,7 +311,7 @@ impl Device {
 }
 
 impl Lifecycle for Device {
-    /// The same ramp for a holder that is gone, one that ended its hold and a device going down.
+    /// The same ramp for a program that is gone, one that disarmed and a device going down.
     fn on_host_lost(&mut self, _now: lifecycle::Instant) -> Step {
         self.ramp_step()
     }
@@ -517,7 +518,12 @@ tier!(telemetry: TelemetryValues => TelemetryQuantities, mark_telemetry;
 /// Setpoints, sim settings and methods
 impl Device {
     fn lifecycle_gate(&self) -> &Gate {
-        self.holds.gate()
+        self.arms.gate()
+    }
+
+    /// The generated server reads `control.arming.state` here.
+    fn arming(&self) -> &Arms<{ api_impl::PLACES }> {
+        self.arms
     }
 
     fn control_lifecycle(&mut self) -> &mut impl Lifecycle {
@@ -729,7 +735,7 @@ impl Device {
         if value == Profile::SpeedSteps && self.lifecycle_gate().check(CONTROL_PLACE, true).is_err()
         {
             return SetResult::SetError(CommonError::WrongState {
-                reason: Detail::text("needs a hold on control"),
+                reason: Detail::text("control has to be armed"),
             });
         }
         if value != self.profile {
@@ -965,12 +971,12 @@ async fn serve_in_process(
         &mut scratch,
         &mut event_scratch,
     );
-    let mut server = server.with_lifecycle(device.holds);
+    let mut server = server.with_arming(device.arms);
     server.on_device_start(start(), device).await;
     run(server, device, stop).await;
 }
 
-/// How the simulated device starts: no hold was lost with it.
+/// How the simulated device starts: no arming was lost with it.
 fn start() -> Start {
     Start {
         cause: ResetCause::PowerOn,
@@ -1002,7 +1008,7 @@ async fn serve_udp<S: DatagramSocket<Addr: SessionKey>>(
 ) {
     let mut buffers = Box::new(UdpBuffers::<MAX_MESSAGE_LEN, UDP_SESSIONS>::new());
     let server = udp_server(link_config(), &socket, TokioClock::new(), &mut buffers);
-    let mut server = server.with_lifecycle(device.holds);
+    let mut server = server.with_arming(device.arms);
     server.on_device_start(start(), device).await;
     run(server, device, stop).await;
 }
@@ -1051,7 +1057,7 @@ async fn run<Tx, Rx, const N: usize, Q>(
     let mut pace = Pace::new(Instant::now(), device.steps, device.time_scale);
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
-            // requests and the holds' times first, in a fixed order: a run on a paused clock repeats itself
+            // requests and the arming's deadline first, in a fixed order: a run on a paused clock repeats itself
             biased;
             ready = server.wait() => {
                 _ = server.handle(ready, device).await;

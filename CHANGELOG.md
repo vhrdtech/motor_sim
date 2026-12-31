@@ -4,9 +4,9 @@
 
 ### Changed
 
-- `motor_demo` needs a hold to drive the motor and ramps it down when the hold ends (DEMO-14).
-- `motor_demo` needs wire_weaver 0.24.0, on the device and the host side (DEMO-14).
-- `motor_demo observe` takes the hold when asked to drive and ends it on exit (DEMO-14).
+- `motor_demo` drives only while a program has armed `control`, and ramps the motor down when the arming ends (DEMO-14).
+- `motor_demo` needs wire_weaver 0.29.0, on the device and the host side (DEMO-14).
+- `motor_demo observe` arms `control` when asked to drive and disarms it on exit (DEMO-14).
 
 ## 0.2.5 - 17 Nov 2026
 

@@ -4645,6 +4645,7 @@ dependencies = [
  "tracing-subscriber",
  "wire_weaver",
  "wire_weaver_client",
+ "ww_arming",
  "ww_client_server",
  "ww_device",
  "ww_si",
@@ -4656,6 +4657,7 @@ name = "motor_demo_api"
 version = "0.3.0"
 dependencies = [
  "ww_api",
+ "ww_arming",
  "ww_si",
 ]
 
@@ -8048,6 +8050,7 @@ dependencies = [
  "embassy-sync",
  "shrink_wrap",
  "wire_weaver",
+ "ww_arming",
  "ww_client_core",
  "ww_client_server",
  "ww_framer",

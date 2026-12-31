@@ -28,6 +28,7 @@ motor_sim = { version = "0.2.5", path = "./motor_sim" }
 
 # wire_weaver by git, pinned by Cargo.lock (`cargo update -p wire_weaver` moves it), until its crates are on crates.io
 ww_api = { git = "https://github.com/vhrdtech/wire_weaver", default-features = false }
+ww_arming = { git = "https://github.com/vhrdtech/wire_weaver", default-features = false }
 wire_weaver = { git = "https://github.com/vhrdtech/wire_weaver", default-features = false }
 wire_weaver_client = { git = "https://github.com/vhrdtech/wire_weaver" }
 ww_client_server = { git = "https://github.com/vhrdtech/wire_weaver", default-features = false }
@@ -39,6 +40,7 @@ ww_stream = { git = "https://github.com/vhrdtech/wire_weaver", default-features 
 # source is patched by its own URL; exact_units' and wire_weaver's shrink_wrap are one git source (romixlab/shrink_wrap).
 # [patch."https://github.com/vhrdtech/wire_weaver"]
 # ww_api = { path = "../wire_weaver/ww_api" }
+# ww_arming = { path = "../wire_weaver/ww_arming" }
 # wire_weaver = { path = "../wire_weaver/wire_weaver" }
 # wire_weaver_client = { path = "../wire_weaver/wire_weaver_client" }
 # ww_client_server = { path = "../wire_weaver/ww_client_server" }

@@ -10,11 +10,12 @@
 //! The device's clock is simulated time: observe periods, timestamps and budgets are in simulated microseconds and
 //! bytes per simulated second.
 //!
-//! Driving the motor takes a hold on [Control] (SRV-118): a write of `control.mode` or of a target, and starting the
-//! built-in speed steps (`sim.profile`), are refused without one. Reading, observing and streaming need none, and
-//! neither does setting up the simulation. When the hold ends, by the holder's own end or because the holder is gone,
-//! the device ramps the setpoints to zero and switches the drive off. While it does, another program's writes of
-//! [Control] and a new hold are refused (`InUse`); a new hold may be taken once the drive is off.
+//! A program that drives the motor arms [Control] first (SRV-122): a write of `control.mode` or of a target, and
+//! starting the built-in speed steps (`sim.profile`), are refused while nobody has armed it. Reading, observing and
+//! streaming need no arming, and neither does setting up the simulation. When the arming ends, because the program
+//! disarmed or is gone, the device ramps the setpoints to zero and switches the drive off. While it does, every write
+//! of [Control] that drives and a new arming are refused (`InUse`); the level can be armed again once the drive is
+//! off. `control.arming.state` shows who has the level, and how the last arming ended.
 //!
 //! Values are `ww_si` quantities. The device picks prefix and storage per property, as each one's docs say: `I32` at
 //! a fixed prefix for signed physical values (the prefix sets the resolution, noise below it costs no bits), `U32`
@@ -41,8 +42,8 @@ pub trait MotorDemo {
     ww_impl!(foc: Foc);
     /// 1 kHz tier: setpoints, speed loop and filtered values.
     ///
-    /// The hold time is 1 s: a client gives a sign of life every quarter of it, so a host that stalls for a moment
-    /// keeps the motor, and a killed program stops it soon. The speed or torque setpoint goes to zero in ten steps
+    /// The device waits 1 s for a ping, and a program pings every quarter of it: one that stalls for a moment keeps
+    /// the motor, and a killed one stops it soon. The speed or torque setpoint goes to zero in ten steps
     /// over 1 s, several times what the 10 Hz speed loop needs to follow, so braking stays gentle. The limit of 2 s
     /// leaves the steps room on a loaded PC. Times are the device's real time, not simulated time.
     #[lifecycle(
@@ -150,6 +151,8 @@ pub trait Control {
     property!(ro+observe+batched observer_error: Degree);
     /// True mechanical speed (simulator): `Milli` `I32`.
     property!(ro+observe+batched speed_true: AngularVelocity);
+    /// Lets a program take the level, so that the motor ramps down when the program is gone.
+    ww_impl!(arming: ww_arming::Arming);
 }
 
 /// Counters and totals, as VESC Tool shows them.
@@ -195,7 +198,7 @@ pub trait Sim {
     /// Motor and inverter.
     property!(rw motor: Preset);
     /// Built-in speed steps the controller follows when on. Writing `control.mode` or a target turns it off.
-    /// Turning them on drives the motor, so it needs the hold on `control`.
+    /// Turning them on drives the motor, so `control` has to be armed.
     #[effect(actuate)]
     property!(rw profile: Profile);
     /// Break or repair the sensor and inverter paths.

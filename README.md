@@ -46,11 +46,12 @@ cargo run --release -p motor_demo -- observe --udp 127.0.0.1:9000 --prop i_q=eve
 cargo run --release -p motor_demo -- list                     # every property with the unit it is shown in
 ```
 
-Driving the motor takes a hold on `control`: `motor_demo observe` takes it when `--mode`, `--erpm`, `--current`,
-`--duty` or `--profile steps` is given, and ends it on exit. Without a hold such a write is refused; reading and
-observing need none. When the hold ends, or 1 s after its program is gone (a kill, a dropped link), the device ramps
-the speed or torque setpoint to zero over 1 s and switches the drive off. A new hold is refused during the ramp. The
-speed steps a device starts with run without a hold, until a setpoint is written.
+A program that drives the motor [arms](https://ww.vhrd.tech/advanced/arming/) `control` first. `motor_demo observe` does
+so for `--mode`, `--erpm`, `--current`, `--duty` or `--profile steps`, and disarms it on exit. The device refuses such a
+write while nobody has armed `control`; reading and observing need no arming. When the program disarms, or 1 s after it
+is gone (a kill, a dropped link), the device ramps the speed or torque setpoint to zero over 1 s and switches the drive
+off. `control` cannot be armed again during the ramp. The speed steps a device starts with run unarmed, until a setpoint
+is written.
 
 What the demo shows and its measured numbers: [Motor controller demo](https://ww.vhrd.tech/examples/motor_demo/) in the wire_weaver docs.
 
